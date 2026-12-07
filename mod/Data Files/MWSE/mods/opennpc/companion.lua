@@ -409,17 +409,59 @@ local function enemy()
 	local best, bestD
 	for _, a in ipairs(tes3.findActorsInProximity({ reference = tes3.player, range = 2000 })) do
 		local ref = a.reference
-		if ref ~= tes3.player and ref ~= this.her() and not a.isDead then
+		-- (at 0 health it's dying: the game takes up to 2 s more to mark it dead, and she kept going after it meanwhile)
+		if ref ~= tes3.player and ref ~= this.her() and not a.isDead and a.health.current > 0 then
 			local d = ref.position:distance(tes3.player.position)
-			local score = (a.inCombat and a.actionData.target == tes3.mobilePlayer and 0) or (a.inCombat and 1) or (a.fight >= 80 and 2) or nil
+			-- (going for him first, then going for her, then out for a fight and not busy with anyone else. Dec 7: anyone in a
+			-- fight used to count, so with "takes on danger too" she attacked a guard who was fighting a mudcrab)
+			local target = a.inCombat and a.actionData and a.actionData.target
+			local herMobile = this.her() and this.her().mobile
+			local score = (target == tes3.mobilePlayer and 0) or (herMobile and target == herMobile and 1) or (not a.inCombat and a.fight >= 80 and 2) or nil
 			if score then d = d + score * 10000 if not bestD or d < bestD then best, bestD = a, d end end
 		end
 	end
 	return best
 end
 
---- Does what the AI picked. Returns ok, why-not.
+-- (a job he gave her with his words, to tell the app how it went: a fight until the foe is down, coming over until she's there)
+local job = nil
+local doCommand
+
+--- Does what the AI picked. Returns ok, why-not. A job from his own words is also a game event (it started, worked or couldn't
+--- be done), so an app can tell him how it went.
 function this.command(action, args, byPlayer)
+	local ok, why = doCommand(action, args)
+	if byPlayer then
+		local senses = require("opennpc.senses")
+		local id = senses.goalStarted(action, ok, why)
+		job = nil
+		if ok and action == "fight" then
+			local r = this.her()
+			local t = r and r.mobile and r.mobile.actionData.target
+			job = { id = id, action = action, foe = t and tes3.makeSafeObjectHandle(t.reference), at = os.clock() }
+		elseif ok and action == "come" then
+			job = { id = id, action = action, at = os.clock() }
+		end
+	end
+	return ok, why
+end
+
+--- Twice a second: how a job he gave her is going.
+local function watchJob()
+	if not job then return end
+	local senses = require("opennpc.senses")
+	local r = this.her()
+	if job.action == "fight" then
+		local f = job.foe and job.foe:valid() and job.foe:getObject()
+		if not f or not f.mobile or f.mobile.isDead then senses.goalDone(job.id, "fight", true) job = nil
+		elseif os.clock() - job.at > 60 then senses.goalDone(job.id, "fight", false, "the fight went on too long") job = nil end
+	elseif job.action == "come" then
+		if r and r.cell == tes3.player.cell and r.position:distance(tes3.player.position) < 400 then senses.goalDone(job.id, "come", true) job = nil
+		elseif os.clock() - job.at > 30 then senses.goalDone(job.id, "come", false, "she couldn't get there") job = nil end
+	end
+end
+
+doCommand = function(action, args)
 	local r = this.her()
 	if not r or not r.mobile then return false, "she isn't here" end
 	if r.mobile.isDead then return false, "she's dead until he revives her" end
@@ -454,6 +496,98 @@ function this.nameChanged()
 	look.apply()
 end
 
+--- The app's call started taking game events: what's true now goes first (the quests he has going).
+function this.eventsOn() require("opennpc.senses").eventsOn() end
+
+-- ------------------------------------------------------------------ what happens, as game events (brain.event)
+
+-- (health, by bands: "low" under 40%, "critical" under 20%, with a little room before it counts as better again; sent only when
+-- it gets worse, at most once in 10 seconds for each of them unless it's critical)
+local bands, bandAt = {}, {}
+local function bandOf(ratio, was)
+	if ratio < 0.2 or (was == "critical" and ratio < 0.25) then return "critical" end
+	if ratio < 0.4 or ((was == "low" or was == "critical") and ratio < 0.45) then return "low" end
+	return "ok"
+end
+local function healthRatio(m) return (m and m.health.base > 0) and math.max(0, m.health.current / m.health.base) or 1 end
+
+-- (a fight: who's in it, how low he and she got, until it's over)
+local fight = nil
+local function clock() return os.clock() end
+
+--- How dangerous a foe is next to him: by its level against his.
+local function stakesOf(m)
+	local lvl = (m and m.object and m.object.level) or 1
+	local his = tes3.player.object.level or 1
+	local r = lvl / math.max(1, his)
+	return (r >= 1 and 0.7) or (r >= 0.6 and 0.5) or 0.3
+end
+
+local function watchHealth(who, m)
+	if not m or m.isDead then
+		bands[who] = nil
+		if m and who == "her" and fight then fight.herDied = true end
+		return
+	end
+	local ratio = healthRatio(m)
+	local was = bands[who] or "ok"
+	local b = bandOf(ratio, was)
+	if fight then
+		if who == "player" then fight.minP = math.min(fight.minP, ratio) else fight.minH = math.min(fight.minH, ratio) end
+		-- (no health left is dying, even before the game's death event comes: a fight she died in is never a close call)
+		if who == "her" and ratio <= 0 then fight.herDied = true end
+	end
+	if b == was then return end
+	bands[who] = b
+	local worse = b == "critical" or (b == "low" and was == "ok")
+	if worse and (b == "critical" or clock() - (bandAt[who] or -100) > 10) then
+		bandAt[who] = clock()
+		brain.event("health_band", { who = who, band = b, hp = math.floor(ratio * 100 + 0.5) / 100 })
+	end
+end
+
+--- A foe went for him or for her: a fight starts (or gets one more in it).
+local function foeJoined(actor, target)
+	local ref = actor.reference
+	local id = ref.baseObject.id:lower()
+	local r = this.her()
+	if not fight then
+		local seen = tes3.player.data.opennpcSeen or {}
+		tes3.player.data.opennpcSeen = seen
+		local first = not seen[id]
+		seen[id] = true
+		fight = { foes = {}, n = 0, minP = healthRatio(tes3.mobilePlayer), minH = healthRatio(r and r.mobile), what = ref.object.name, quietSince = nil, herDied = false }
+		brain.event("threat_started", { who = "foe", id = id, what = ref.object.name, target = target, stakes = stakesOf(actor), first = first })
+	elseif not fight.foes[ref] then
+		brain.event("threat_changed", { who = "foe", id = id, what = ref.object.name, n = fight.n + 1 })
+	end
+	if not fight.foes[ref] then fight.foes[ref] = tes3.makeSafeObjectHandle(ref) fight.n = fight.n + 1 end
+end
+
+--- Twice a second: is the fight over? (every foe in it dead: won; none of them fighting for 5 seconds: it just ended)
+local function watchFight()
+	if not fight then return end
+	local alive, fighting = 0, 0
+	local here = tes3.player.cell
+	for _, h in pairs(fight.foes) do
+		local x = h:valid() and h:getObject()
+		-- (a foe left behind in another place, or far off, isn't in this fight any more)
+		local near = x and (x.cell == here or (not x.cell.isInterior and not here.isInterior)) and x.position:distance(tes3.player.position) < 4000
+		if near and x.mobile and not x.mobile.isDead then
+			alive = alive + 1
+			if x.mobile.inCombat then fighting = fighting + 1 end
+		end
+	end
+	if alive > 0 and fighting > 0 then fight.quietSince = nil return end
+	if alive > 0 then
+		fight.quietSince = fight.quietSince or clock()
+		if clock() - fight.quietSince < 5 then return end
+	end
+	brain.event("threat_ended", { outcome = alive == 0 and "won" or "ended", what = fight.what, n = fight.n,
+		min_hp = math.floor(fight.minP * 100 + 0.5) / 100, min_hp_her = (not fight.herDied) and math.floor(fight.minH * 100 + 0.5) / 100 or nil })
+	fight = nil
+end
+
 -- ------------------------------------------------------------------ the game's events
 
 local watch
@@ -473,6 +607,15 @@ function this.tick()
 	if not tes3.player or tes3.menuMode() or not chargenDone() then return end
 	-- (not in the first seconds after a load or a jump: the world is still being put together)
 	if settleTicks > 0 then settleTicks = settleTicks - 1 return end
+	do
+		local x = this.her()
+		watchHealth("player", tes3.mobilePlayer)
+		if x then watchHealth("her", x.mobile) end
+		watchFight()
+		watchJob()
+		require("opennpc.senses").tick()
+		if this.takeOnDanger then this.takeOnDanger(x) end
+	end
 	local r = this.her()
 	if not r then
 		this.spawn()
@@ -504,6 +647,7 @@ end
 function this.onLoaded()
 	handle = nil
 	settleTicks = 4
+	fight, bands, bandAt, job = nil, {}, {}, nil   -- (a fight, a health band or a job from before the load isn't happening now)
 	brain.restart()
 	if watch then pcall(function() watch:cancel() end) end
 	watch = timer.start({ type = timer.simulate, duration = 0.5, iterations = -1, persist = false, callback = this.tick })
@@ -541,14 +685,52 @@ function this.onCombatStarted(e)
 	if e.target == tes3.mobilePlayer and e.actor and e.actor.reference and (not r or e.actor ~= r.mobile) then
 		brain.happened(e.actor.reference.object.name .. " attacked " .. this.ownerName())
 	end
+	-- (a fight with him or her in it, as a game event)
+	if e.actor and e.actor.reference and e.actor ~= tes3.mobilePlayer and (not r or e.actor ~= r.mobile) then
+		if e.target == tes3.mobilePlayer then foeJoined(e.actor, "player")
+		elseif r and e.target == r.mobile then foeJoined(e.actor, "her") end
+	end
 	if not r or not r.mobile or r.mobile.isDead or this.state(r).mode ~= "follow" then return end
+	-- (the player's settings: "only what I ask" or "hands off" and she stays out of his fights unless he tells her to fight)
+	if brain.dial("initiative") == "orders" or brain.dial("help") == "handsoff" then return end
 	local me = r.mobile
 	if e.target == tes3.mobilePlayer and e.actor ~= me then
 		me:startCombat(e.actor)
+		this.carry(r)
 	elseif e.actor == tes3.mobilePlayer and e.target ~= me then
 		me:startCombat(e.target)
+		this.carry(r)
 	end
 end
+
+--- "Carry me": she fights harder in his fights (Fortify Attack 30 for half a minute).
+function this.carry(r)
+	if brain.dial("help") ~= "carry" or not r or not r.mobile then return end
+	tes3.applyMagicSource({ reference = r, name = "Open NPC: carry", bypassResistances = true, effects = { { id = tes3.effect.fortifyAttack, min = 30, max = 30, duration = 30 } } })
+end
+
+--- "Takes on danger too": twice a second, when she isn't fighting, she goes after anything near him that's fighting or out
+--- for a fight, before it gets to him.
+local function takeOnDanger(r)
+	-- ("only what I ask" / "hands off": the game's own follower rules can still pull her into his fight; she lets it go unless
+	-- he told her to fight or it's after her)
+	if (brain.dial("initiative") == "orders" or brain.dial("help") == "handsoff") and r and r.mobile and r.mobile.inCombat and not r.mobile.isDead then
+		local t = r.mobile.actionData.target
+		local ordered = job and job.action == "fight"
+		local afterHer = t and t.actionData and t.actionData.target == r.mobile
+		if not ordered and not afterHer then r.mobile:stopCombat(true) if this.state(r).mode == "follow" then setFollow(r) end end
+		return
+	end
+	if brain.dial("initiative") ~= "free" or brain.dial("help") == "handsoff" then return end
+	if not r or not r.mobile or r.mobile.isDead or r.mobile.inCombat or this.state(r).mode ~= "follow" then return end
+	local foe = enemy()
+	if foe and foe.reference.position:distance(tes3.player.position) < 1200 then
+		r.mobile:startCombat(foe)
+		this.carry(r)
+		log("goes after %s on her own", foe.reference.object.name)
+	end
+end
+this.takeOnDanger = takeOnDanger
 
 function this.onLevelUp(e)
 	brain.happened(string.format("%s reached level %d, and you leveled up with them", this.ownerName(), e and e.level or tes3.player.object.level))
@@ -567,9 +749,17 @@ end
 function this.onDeath(e)
 	local r = this.her()
 	if r and e.reference == r then
-		log("died; waiting to be revived")
+		log("died; waiting to be revived (game events key: %s)", brain.eventsOn() and "yes" or "no")
 		brain.happened("you died")
-	elseif e.reference == tes3.player then brain.happened(this.ownerName() .. " died") end
+		if fight then fight.herDied = true end
+		bands.her = nil
+		brain.event("died", { who = "her", where = tes3.player.cell.displayName, by = fight and fight.what or nil })
+	elseif e.reference == tes3.player then
+		brain.happened(this.ownerName() .. " died")
+		local by = fight and fight.what or nil
+		fight, bands.player = nil, nil   -- (his death ends the fight; it's the moment, not the fight)
+		brain.event("died", { who = "player", where = tes3.player.cell.displayName, by = by })
+	end
 end
 
 --- He used her body: she's back on her feet right there, with her level-ups and look, half her health, following him.
@@ -585,6 +775,7 @@ function this.revive(r)
 		setFollow(x)
 		log("revived")
 		brain.happened(this.ownerName() .. " revived you")
+		brain.event("revived", { who = "her", by = "player" })
 	end)
 end
 
@@ -615,6 +806,7 @@ end
 
 function this.init()
 	look.init(this)
+	require("opennpc.senses").init(this)
 	event.register(tes3.event.loaded, this.onLoaded)
 	event.register(tes3.event.cellChanged, this.onCellChanged)
 	event.register(tes3.event.combatStarted, this.onCombatStarted)

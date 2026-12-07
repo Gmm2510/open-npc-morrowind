@@ -979,6 +979,144 @@ table.insert(steps, function()
 	end)
 end)
 
+-- ------------------------------------------------------------------ game events, as they happen (an app that takes them)
+
+local function events()
+	local body = socketHttp.request(STANDIN .. "/events")
+	local j = body and json.decode(body) or {}
+	return j.events or {}
+end
+local function eventOf(k, test)
+	for _, e in ipairs(events()) do if e.k == k and (not test or test(e)) then return e end end
+	return nil
+end
+local function quick(e) return e and (e.arrived - e.t) < 2 end
+
+table.insert(steps, function()
+	-- (a call with an app that takes game events: the wait door gives the key, and events go without anyone talking)
+	control("call=1&events=1&clear=1&reply=nothing")
+	waitFor(30, function() return require("opennpc.brain").eventsOn() end, function(ok)
+		check("an app that takes events gets them during a call", ok, ok and "the mod has the app's key" or "no key from the wait door")
+		-- (the quests he has going go out as the call starts, read from his journal)
+		waitFor(6, function() return eventOf("objectives") ~= nil end, function(gotQ)
+			local q = eventOf("objectives")
+			local items = q and q.items or {}
+			local names = {}
+			for i, it in ipairs(items) do if i <= 3 then table.insert(names, tostring(it.name)) end end
+			check("the quests he has going go out when a call starts", gotQ and type(items) == "table" and (#items == 0 or (items[1].name and items[1].step)),
+				gotQ and string.format("%d quests (of %s), first: %s", #items, tostring(q.total), table.concat(names, "; ")) or "no quests event")
+		end)
+		tes3.runLegacyScript({ command = "tgm" })
+		local r = her()
+		local crab = tes3.createReference({ object = "mudcrab", position = companion.spotNear(tes3.player, 260, { tes3.player, r }), orientation = tes3.player.orientation, cell = tes3.player.cell })
+		later(0.5, function()
+			crab.mobile:startCombat(tes3.mobilePlayer)
+			-- (this checks the fight's game events, not her fighting: her joining his fights has its own checks below. Dec 7:
+			-- twice in three runs she didn't kill the crab within 45 s, so after 20 s the test ends it, and says why she didn't)
+			waitFor(20, function() return crab.mobile == nil or crab.mobile.isDead end, function(dead)
+				local how = "she killed it"
+				if not dead then
+					local x, cm = her(), crab.mobile
+					local t = x.mobile.actionData and x.mobile.actionData.target
+					how = string.format("the test ended it after 20 s (she: mode %s, in combat %s, after the crab %s, %.0f from it; the crab: health %.0f, after %s)",
+						companion.state(x).mode, tostring(x.mobile.inCombat), tostring(t == cm), x.position:distance(crab.position), cm.health.current,
+						cm.actionData and cm.actionData.target == tes3.mobilePlayer and "him" or (cm.actionData and cm.actionData.target == x.mobile and "her" or "nobody"))
+					cm:kill()
+				end
+				waitFor(6, function() return eventOf("threat_ended", function(x) return x.outcome == "won" end) ~= nil end, function()
+					-- (the fight starts with whoever the foe goes for first: him, or her when she gets there first)
+					local s, e = eventOf("threat_started", function(x) return x.target == "player" or x.target == "her" end), eventOf("threat_ended", function(x) return x.outcome == "won" end)
+					check("a fight goes out as it starts and when it's won", quick(s) and quick(e) and s.what ~= nil,
+						string.format("%s; started: %s (%s), won: %s", how, s and s.what or "none", s and string.format("%.1f s", s.arrived - s.t) or "-", e and string.format("%.1f s", e.arrived - e.t) or "none"))
+					tes3.runLegacyScript({ command = "tgm" })
+					local m = tes3.mobilePlayer
+					local hp = m.health.current
+					tes3.setStatistic({ reference = tes3.player, name = "health", current = math.max(1, math.floor(m.health.base * 0.15)) })
+					waitFor(4, function() return eventOf("health_band", function(x) return x.who == "player" and x.band == "critical" end) ~= nil end, function(ok2)
+						local b = eventOf("health_band", function(x) return x.who == "player" and x.band == "critical" end)
+						check("his health going critical goes out at once", ok2 and quick(b), b and string.format("hp %.2f, %.1f s", b.hp or -1, b.arrived - b.t) or "none")
+						tes3.setStatistic({ reference = tes3.player, name = "health", current = hp })
+						local x = her()
+						x.mobile:kill()
+						-- (the game reports a death 1.5 to 2.2 s after the kill (Dec 7 probe): revive her once it has; a revive
+						-- at a fixed 2 s sometimes came first, and then no death was ever reported)
+						waitFor(6, function() return x.mobile.isDead and eventOf("died", function(y) return y.who == "her" end) ~= nil end, function()
+							tes3.player:activate(x)
+							later(3, function()
+								local d, v = eventOf("died", function(y) return y.who == "her" end), eventOf("revived", function(y) return y.who == "her" end)
+								check("her death and her revive go out", quick(d) and quick(v), string.format("died: %s, revived: %s", tostring(d ~= nil), tostring(v ~= nil)))
+								control("call=0")
+								waitFor(30, function() return not require("opennpc.brain").eventsOn() end, function(off)
+									local n = #events()
+									later(2, function()
+										local x2 = her()
+										x2.mobile:kill()
+										later(2, function()
+											tes3.player:activate(x2)
+											later(2, function()
+												check("no events after the call ends", off and #events() == n, string.format("%d events before the call ended, %d after", n, #events()))
+												control("events=0")
+												waitFor(10, function() return dist(her()) < 400 end, function() nextStep() end)
+											end)
+										end)
+									end)
+								end)
+							end)
+						end)
+					end)
+				end)
+			end)
+		end)
+	end)
+end)
+
+-- ------------------------------------------------------------------ the player's settings for what she does on her own
+
+table.insert(steps, function()
+	-- ("only what I ask": a mudcrab goes for him and she stays out of it)
+	control("initiative=orders&help=wingman")
+	local brain = require("opennpc.brain")
+	waitFor(30, function() return brain.dial("initiative") == "orders" end, function(got)
+		tes3.runLegacyScript({ command = "tgm" })
+		local r = her()
+		local crab = tes3.createReference({ object = "mudcrab", position = companion.spotNear(tes3.player, 300, { tes3.player, r }), orientation = tes3.player.orientation, cell = tes3.player.cell })
+		later(0.5, function()
+			crab.mobile:startCombat(tes3.mobilePlayer)
+			later(8, function()
+				local x = her()
+				local stayed = not (x.mobile.inCombat and x.mobile.actionData.target == crab.mobile)
+				check("\"only what I ask\": she stays out of his fight", got and stayed, string.format("setting reached her: %s; after 8 s she %s", tostring(got), stayed and "kept out of it" or "was fighting the mudcrab"))
+				if crab.mobile and not crab.mobile.isDead then crab.mobile:kill() end
+				-- ("takes on danger too": a mudcrab out for a fight near him, not yet fighting anyone; she goes after it first)
+				control("initiative=free")
+				waitFor(30, function() return brain.dial("initiative") == "free" end, function(got2)
+					local crab2 = tes3.createReference({ object = "mudcrab", position = companion.spotNear(tes3.player, 500, { tes3.player, x }), orientation = tes3.player.orientation, cell = tes3.player.cell })
+					crab2.mobile.fight = 100
+					waitFor(12, function() return crab2.mobile == nil or crab2.mobile.isDead or (x.mobile.inCombat and x.mobile.actionData.target == crab2.mobile) end, function(went)
+						-- (when she didn't: what was near him, and what she was doing)
+						local near = {}
+						if not went then
+							for _, a in ipairs(tes3.findActorsInProximity({ reference = tes3.player, range = 2000 })) do
+								if a.reference ~= tes3.player and a.reference ~= x then
+									table.insert(near, string.format("%s%s: health %.0f, dead %s, %.0f away, fight %d, in combat %s", a.reference.object.name, a == crab2.mobile and " (the new one)" or "",
+										a.health.current, tostring(a.isDead), a.reference.position:distance(tes3.player.position), a.fight, tostring(a.inCombat)))
+								end
+							end
+							table.insert(near, string.format("she: mode %s, in combat %s, %.0f from the new one", companion.state(x).mode, tostring(x.mobile.inCombat), x.position:distance(crab2.position)))
+						end
+						check("\"takes on danger too\": she goes after it first", got2 and went, string.format("setting reached her: %s; she %s%s", tostring(got2), went and "went for the mudcrab" or "didn't", #near > 0 and (" (" .. table.concat(near, "; ") .. ")") or ""))
+						waitFor(40, function() return crab2.mobile == nil or crab2.mobile.isDead end, function()
+							tes3.runLegacyScript({ command = "tgm" })
+							control("initiative=assist")
+							waitFor(10, function() return brain.dial("initiative") == "assist" end, function() nextStep() end)
+						end)
+					end)
+				end)
+			end)
+		end)
+	end)
+end)
+
 table.insert(steps, function()
 	-- (over the whole run, fights included: none of the game's voice lines for her got through)
 	check("never speaks with the game's voice", #voices.passed == 0,
@@ -1098,6 +1236,43 @@ local function photoProbe()
 	later(2, nextTry)
 end
 
+-- (with "death" in the probe file: how long after mobile:kill() the game reports her death, idle and mid-fight; Dec 7, the
+-- suite's "her death and her revive go out" revived her 2 s after the kill and twice saw no death)
+local function deathProbe()
+	local clock = require("socket").gettime
+	local killedAt, seen = nil, nil
+	event.register(tes3.event.death, function(e)
+		if e.reference == her() then seen = clock() say("probe death: the death event came %.2f s after the kill", killedAt and (seen - killedAt) or -1) end
+	end, { priority = 1000 })
+	local function trial(label, setup, after)
+		local r = her()
+		setup(r, function(cleanup)
+			local x = her()
+			killedAt, seen = clock(), nil
+			say("probe death %s: kill; her health %.0f, in combat %s, %.0f away, dead %s", label, x.mobile.health.current, tostring(x.mobile.inCombat), dist(x), tostring(x.mobile.isDead))
+			x.mobile:kill()
+			waitFor(10, function() return seen ~= nil end, function(ok)
+				say("probe death %s: %s; dead %s, health %.0f", label, ok and string.format("reported after %.2f s", seen - killedAt) or "NOT reported within 10 s", tostring(x.mobile.isDead), x.mobile.health.current)
+				if cleanup then cleanup() end
+				tes3.player:activate(x)
+				later(3, function() say("probe death %s: after the revive dead %s", label, tostring(her().mobile.isDead)) after() end)
+			end)
+		end)
+	end
+	trial("idle", function(r, go) later(1, function() go() end) end, function()
+		trial("mid-fight", function(r, go)
+			local crab = tes3.createReference({ object = "mudcrab", position = companion.spotNear(tes3.player, 260, { tes3.player, r }), orientation = tes3.player.orientation, cell = tes3.player.cell })
+			later(0.5, function()
+				crab.mobile:startCombat(r.mobile)
+				r.mobile:startCombat(crab.mobile)
+				later(3, function() go(function() if crab.mobile and not crab.mobile.isDead then crab.mobile:kill() end end) end)
+			end)
+		end, function()
+			trial("right after a revive", function(r, go) later(0.5, function() go() end) end, finish)
+		end)
+	end)
+end
+
 if exists("Data Files\\MWSE\\opennpc_test.probe") then
 	local f = io.open("Data Files\\MWSE\\opennpc_test.probe", "r")
 	local kind = f and (f:read("*l") or "") or ""
@@ -1106,6 +1281,13 @@ if exists("Data Files\\MWSE\\opennpc_test.probe") then
 	if kind:find("look") then
 		table.insert(steps, function() waitFor(10, function() return her() ~= nil end, function() later(2, nextStep) end) end)
 		for _, st in ipairs(lookSteps) do table.insert(steps, st) end
+	elseif kind:find("scene") then
+		-- (a scripted scene for before-and-after recordings: scene.lua; she has 8 s to settle beside him first)
+		local scene = require("opennpc_test.scene")({ her = her, later = later, say = say, finish = finish, companion = companion, coc = coc, closeMenus = closeMenus, putHim = putHim, kind = kind:match("scene%d*") })
+		table.insert(steps, function() waitFor(10, function() return her() ~= nil end, function() later(8, nextStep) end) end)
+		for _, st in ipairs(scene) do table.insert(steps, st) end
+	elseif kind:find("death") then
+		table.insert(steps, function() waitFor(10, function() return her() ~= nil end, function() later(4, deathProbe) end) end)
 	else
 		table.insert(steps, function() waitFor(10, function() return her() ~= nil end, kind:find("photo") and photoProbe or probe) end)
 	end
@@ -1192,7 +1374,7 @@ end)
 
 -- (a hard stop, so a stuck step never leaves the game running)
 event.register(tes3.event.initialized, function()
-	timer.start({ type = timer.real, duration = 800, callback = function()
+	timer.start({ type = timer.real, duration = 1100, callback = function()
 		say("TIMEOUT: the run took too long")
 		finish()
 	end })

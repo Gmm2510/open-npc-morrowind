@@ -6,6 +6,10 @@
 --- example out loud on a voice call (the app adds his words to the next question itself), or a call starts. The door can
 --- also give her name: the companion picked in the app, so the one in the game is the one on the call.
 --- One question at a time, at most one every 2.5 seconds; whatever comes up while one is out is asked next.
+---
+--- Game events: during a call, an app whose wait door hands out an events key ("obs") also gets what happens in the game as it
+--- happens (POST address/events: { key, events }), so it can react without waiting for anyone to talk. Each event is a kind
+--- and plain details (who, what, ...), in words that fit any game; no AI is asked for them. Apps without the key get none.
 
 local net = require("opennpc.net")
 local socket = require("socket")
@@ -36,6 +40,14 @@ local function reset()
 		misses = 0,
 		asks = 0,
 		generation = (state.generation or 0) + 1,
+		-- (game events: the app's key for this call, this game session's name and count, and what's waiting to go)
+		obsKey = nil,
+		epoch = string.format("%x%04x", os.time(), math.random(0, 65535)),
+		seq = 0,
+		pend = {},
+		obsBusy = false,
+		obsAt = nil,
+		obsMiss = 0,
 	}
 end
 
@@ -51,12 +63,72 @@ function this.appName() return state.appName end
 function this.waitDoor() return state.waitOn end
 function this.busy() return state.busy end
 function this.asks() return state.asks end
+function this.eventsOn() return state.obsKey ~= nil end
+--- The player's settings for what she does on her own, if the app gives them: initiative "orders" | "assist" | "free", help
+--- "handsoff" | "wingman" | "carry". Without an app that gives them: "assist" and "wingman" (what she always did).
+function this.dial(name) local d = state.dials or {} return d[name] or (name == "initiative" and "assist") or (name == "help" and "wingman") or nil end
 
 --- Something worth a question came up: ask as soon as it's allowed.
 function this.want(reason) state.reasons[reason] = true end
 
 --- Something happened in the game; a line of it goes in the next question.
 function this.happened(line) if line and line ~= "" then push(state.happened, line, 8) end end
+
+-- (kinds that go out at once; the rest wait a moment so ones that come together go together)
+local URGENT = { died = true, revived = true, health_band = true, threat_started = true }
+
+--- Something happened in the game, as a typed event for an app that takes them (it gave a key during a call): sent right
+--- away, without waiting for anyone to talk. k: the kind; f: the details (who, what, ...). Nothing is sent otherwise.
+function this.event(k, f)
+	if not (state.waitOn == true and state.call and state.obsKey) then
+		-- (a big moment that can't go out is worth a line in the log, with why)
+		if k == "died" or k == "revived" or k == "threat_started" then log("%s not sent: wait door %s, call %s, key %s", k, tostring(state.waitOn), tostring(state.call), state.obsKey and "yes" or "no") end
+		return
+	end
+	if state.seq == 0 then
+		state.seq = 1
+		-- (who he is in the game: an app can keep what they lived through per character)
+		table.insert(state.pend, { v = 1, k = "session_start", seq = 1, epoch = state.epoch, t = now(), player = body and body.ownerName() or nil })
+	end
+	f = f or {}
+	state.seq = state.seq + 1
+	f.v, f.k, f.seq, f.epoch, f.t = 1, k, state.seq, state.epoch, now()
+	table.insert(state.pend, f)
+	while #state.pend > 32 do table.remove(state.pend, 1) end
+	local due = URGENT[k] and now() or now() + 0.15
+	state.obsAt = state.obsAt and math.min(state.obsAt, due) or due
+end
+
+local function sendEvents()
+	local batch = {}
+	for i, e in ipairs(state.pend) do batch[i] = e end
+	state.obsBusy = true
+	local gen = state.generation
+	net.request({ method = "POST", url = url("/events"), body = json.encode({ key = state.obsKey, events = batch }), headers = headers(), timeout = 5,
+		done = function(status, raw, err)
+			if gen ~= state.generation then return end
+			state.obsBusy = false
+			if math.floor((status or 0) / 100) == 2 then
+				-- (sent: out of the list; anything that came up meanwhile goes next)
+				local sent = {}
+				for _, e in ipairs(batch) do sent[e] = true end
+				local left = {}
+				for _, e in ipairs(state.pend) do if not sent[e] then table.insert(left, e) end end
+				state.pend, state.obsMiss = left, 0
+				if #left > 0 then state.obsAt = now() end
+				return
+			end
+			-- (an old call's key: those moments belonged to that call. No such door: this app takes no events.)
+			if status == 403 or status == 404 then
+				if status == 404 then log("this app takes no game events") end
+				state.obsKey, state.pend, state.obsAt = nil, {}, nil
+				return
+			end
+			state.obsMiss = state.obsMiss + 1
+			if state.obsMiss > 5 then state.pend, state.obsMiss, state.obsAt = {}, 0, nil log("couldn't send game events: %s", tostring(err or status)) return end
+			state.obsAt = now() + math.min(2, 0.25 * 2 ^ state.obsMiss)
+		end })
+end
 
 -- ------------------------------------------------------------------ the question
 
@@ -158,16 +230,20 @@ local function ask()
 	state.reasons = {}
 	state.busy = true
 	state.lastAsk = now()
-	local playerAsked = reasons.words or reasons.call or false
+	-- (a call starting means he's there, not that he asked for anything)
+	local playerAsked = reasons.words or false
 	local req = this.question(reasons)
+	local told = state.happened
 	state.happened = {}
 	local gen = state.generation
+	-- (a question that didn't get through: what happened goes in the next one, before anything newer)
+	local function keep() for i = #told, 1, -1 do table.insert(state.happened, 1, told[i]) end while #state.happened > 8 do table.remove(state.happened, 1) end end
 	net.request({ method = "POST", url = url("/chat/completions"), body = json.encode(req), headers = headers(), timeout = 60,
 		done = function(status, raw, err)
 			if gen ~= state.generation then return end
 			state.busy = false
-			if err then log("couldn't reach the AI: %s", err) return end
-			if math.floor((status or 0) / 100) ~= 2 then log("couldn't reach the AI: %s %s", tostring(status), cut(raw, 200)) return end
+			if err then log("couldn't reach the AI: %s", err) keep() return end
+			if math.floor((status or 0) / 100) ~= 2 then log("couldn't reach the AI: %s %s", tostring(status), cut(raw, 200)) keep() return end
 			local ok, e = pcall(answer, raw, playerAsked)
 			if not ok then log("the AI's answer couldn't be read: %s", tostring(e)) end
 		end })
@@ -226,6 +302,21 @@ local function waitOnce()
 		if state.since ~= nil and words > state.since then this.want("words") end
 		if nowCall and not state.call then this.want("call") end
 		state.since, state.call = words, nowCall
+		-- (what she may do on her own, if the app says)
+		if type(j.dials) == "table" then
+			local was = json.encode(state.dials or {})
+			state.dials = { initiative = tostring(j.dials.initiative or "assist"), help = tostring(j.dials.help or "wingman") }
+			if json.encode(state.dials) ~= was then log("on her own: %s, help: %s", state.dials.initiative, state.dials.help) end
+		end
+		-- (game events: the app's key for this call, if it takes them; none after the call)
+		local key = nowCall and type(j.obs) == "string" and j.obs ~= "" and j.obs or nil
+		if key ~= state.obsKey then
+			local fresh = key and not state.obsKey
+			if fresh then log("the app takes game events: they go as they happen") end
+			state.obsKey = key
+			if fresh and body and body.eventsOn then pcall(body.eventsOn) end   -- (what's true now goes first, like the quests)
+			if not key then state.pend, state.obsAt = {}, nil end
+		end
 	end })
 end
 
@@ -236,6 +327,11 @@ function this.frame()
 	net.pump()
 	if not body or not config or not config.url or config.url == "" then return end
 	if not state.waiting and now() >= state.napUntil then waitOnce() end
+	-- (game events go on their own, whatever the questions are doing)
+	if #state.pend > 0 and not state.obsBusy and state.obsAt and now() >= state.obsAt then
+		state.obsAt = nil
+		if state.obsKey then sendEvents() else state.pend = {} end
+	end
 	if state.busy or next(state.reasons) == nil or not body.ready() then return end
 	if now() < state.lastAsk + MIN_GAP then return end
 	ask()
@@ -251,9 +347,9 @@ end
 --- A new game or a load: no reply from before lands in it.
 function this.restart()
 	net.cancelAll()
-	local keepName = state.appName
+	local keepName, keepDials = state.appName, state.dials
 	reset()
-	state.appName = keepName
+	state.appName, state.dials = keepName, keepDials
 	findModel()
 end
 
